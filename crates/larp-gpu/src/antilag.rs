@@ -23,8 +23,8 @@
 //!   once, and then nothing more (the interface stays, unused).
 //! - Automatically off while frame generation runs (Anti-Lag 2 and
 //!   generated frames both pace the queue): the driver is told off once as
-//!   soon as [`crate::dlssfg`] or Streamline's DLSS-G generates, and on
-//!   again once it stops.
+//!   soon as [`crate::dlssfg`], Streamline's DLSS-G or XeSS FG owns pacing,
+//!   and on again once it stops.
 //! - A silent no-op, logged once, when the AMD driver extension is
 //!   unavailable: a card of another make (`amdxc64.dll` not loaded) or a
 //!   driver that does not export `AmdExtD3DCreateInterface`/refuses the
@@ -164,9 +164,12 @@ fn wanted() -> bool {
 /// - Streamline's DLSS-G: it owns the frame generation and a count is asked
 ///   for (`slfg::live() && dlssfg::asked_count() != 0`), since that backend
 ///   generates at each present without a count of ours.
+/// - XeSS: its native chain owns pacing while the multiplier is on. XeLL
+///   sleeps even on untagged frames, so do not toggle Anti-Lag on for them.
 fn fg_enabled() -> bool {
     crate::dlssfg::generated_each() != 0
         || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
+        || (crate::xefg::presents() && crate::dlssfg::asked_count() != 0)
 }
 
 /// The driver's interface, or why there is none; looked for at the first

@@ -249,6 +249,18 @@ mod tests {
         assert_eq!(r.snapshot_with_generation(1000.0, 1080, (0, "", false)).screen_fps, 40.0);
     }
 
+    #[test]
+    fn xess_fg_small_panel_keeps_measured_output_when_interpolation_is_skipped() {
+        let mut r = recorder_with(0);
+        for (pictures, expected) in [(80, 80.0), (60, 60.0), (40, 40.0)] {
+            r.counts = (1000, 0.0, 40);
+            let snapshot = r.snapshot_with_generation(1000.0, 1000 + pictures, (2, "XeSS", false));
+            assert_eq!(snapshot.fps, 40.0);
+            assert_eq!(snapshot.generation.0, 2);
+            assert_eq!(snapshot.screen_fps, expected);
+        }
+    }
+
     /// The 1 % low is shown from 100 frames and includes the whole slow tail.
     #[test]
     fn low_needs_enough_frames() {

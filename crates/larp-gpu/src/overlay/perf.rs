@@ -134,9 +134,13 @@ fn session(t: u32) -> u32 {
     t / 3
 }
 
-/// Frame generation now: frames shown for each of the title's (0: off), its name, and whether it
-/// is AMD's (one added to each).
+/// Frame generation for the overlay: multiplier (0: off), backend name, and whether it
+/// is AMD's. For XeSS the requested multiplier controls visibility only; the output FPS
+/// is measured from presents, including any frames where interpolation was skipped.
 pub(super) fn generation() -> (u32, &'static str, bool) {
+    if crate::xefg::presents() {
+        return (xess_panel_multiplier(crate::dlssfg::asked_count()), "XeSS", false);
+    }
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
         return if n > 1 { (n, "DLSS", false) } else { (0, "", false) };
@@ -149,6 +153,12 @@ pub(super) fn generation() -> (u32, &'static str, bool) {
         ),
         None => (0, "", false),
     }
+}
+
+/// Keep the output FPS visible for an enabled native XeSS swap chain even if
+/// its most recent Present was not interpolated. Never estimate FPS from this.
+fn xess_panel_multiplier(requested: u32) -> u32 {
+    if requested == 0 { 0 } else { requested.saturating_add(1) }
 }
 
 /// Swap chain presents so far, on either path (the title's frames, and
@@ -537,8 +547,8 @@ mod sampler {
             }
             let (each, _, _) = super::generation();
             let shown = if crate::slfg::live() {
-                // Keep Streamline's existing estimate. AMD's native callback
-                // counts generated pictures, so it uses the measured path below.
+                // Keep Streamline's existing estimate. AMD's native callback and
+                // XeSS's SDK count generated pictures, so they use the measured path below.
                 (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
             } else {
                 match (self.presents.front(), self.presents.back()) {
@@ -685,6 +695,16 @@ mod sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xess_panel_stays_visible_on_uninterpolated_frames_until_turned_off() {
+        let each = xess_panel_multiplier(1);
+        assert_eq!(each, 2);
+        assert_eq!(measured_fg_rate(each, 80, 1.0), Some(80.0));
+        assert_eq!(measured_fg_rate(each, 40, 1.0), Some(40.0));
+        assert_eq!(xess_panel_multiplier(0), 0);
+        assert_eq!(measured_fg_rate(xess_panel_multiplier(0), 40, 1.0), None);
+    }
 
     #[test]
     fn measured_fg_rate_uses_reported_pictures_not_requested_multiplier() {

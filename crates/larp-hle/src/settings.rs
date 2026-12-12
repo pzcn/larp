@@ -63,6 +63,24 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
+/// Native XeSS owns the swap chain for the life of the process. Other
+/// generators retain their existing live selection semantics.
+fn xess_transition_requires_restart(running: Option<f64>, wanted: Option<f64>) -> bool {
+    (running == Some(5.0)) != (wanted == Some(5.0))
+}
+
+#[cfg(test)]
+#[test]
+fn only_transitions_into_or_out_of_xess_need_a_restart() {
+    for (running, wanted, expected) in [
+        (None, Some(5.0), true), (Some(5.0), None, true),
+        (Some(2.0), Some(5.0), true), (Some(5.0), Some(2.0), true),
+        (Some(5.0), Some(5.0), false), (Some(2.0), Some(4.0), false),
+    ] {
+        assert_eq!(xess_transition_requires_restart(running, wanted), expected);
+    }
+}
+
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
@@ -76,6 +94,14 @@ impl Opt {
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
         match self.def.when {
+            _ if self.def.target == Target::FrameGenerator
+                && xess_transition_requires_restart(
+                    self.running.map(|i| self.def.choices[i].value),
+                    self.wanted.map(|i| self.def.choices[i].value),
+                ) =>
+            {
+                When::Start("switching into or out of XeSS requires replacing the native swap chain")
+            }
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && larp_gpu::hud_layout::virtual_hud() =>
             {
@@ -344,6 +370,7 @@ fn env_with(
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -520,6 +547,9 @@ fn ours(target: Target, value: Option<f64>) {
 }
 
 fn display_choice(target: Target, text: &str) -> String {
+    if target == Target::FrameGenerator && text == "xess" {
+        return "XeSS".to_owned();
+    }
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }

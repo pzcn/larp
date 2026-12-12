@@ -18908,10 +18908,14 @@ impl Host {
             settle_now(WHY_SYNC);
             if crate::fsrfg::proxy() { crate::dlssfg::before_replace(); } else { crate::dlssfg::before_resize(); }
             crate::slfg::resizing();
-            // Also retire windows whose destruction we did not observe.
+            crate::xefg::resizing();
+            // Also retire windows whose destruction we did not observe:
+            // until a swap chain is made for another, the helpers that
+            // read it find none (a newer window already shown stays).
             window_destroyed(p.hwnd.0);
             *presenter = None;
             if crate::fsrfg::proxy() { crate::fsrfg::destroy_proxy(); }
+            crate::xefg::destroy_proxy();
         }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -18928,6 +18932,7 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            crate::xefg::resizing();
             let count = buffers();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -19010,6 +19015,23 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            // XeSS tags the HUD-less image in an exact legacy COPY_SOURCE state.
+            // A layout merely compatible with copy reads is not sufficient.
+            let exact: Vec<[crate::barriers::Texture; 2]> = if whole && crate::xefg::presents() {
+                shown.layouts().into_iter()
+                    .filter(|&(_, layout)| layout != crate::barriers::LAYOUT_COPY_SOURCE
+                        && crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE))
+                    .map(|(sub, layout)| crate::barriers::around(texture, sub, layout, crate::barriers::ACCESS_COPY_SOURCE))
+                    .collect()
+            } else { Vec::new() };
+            if !exact.is_empty() {
+                crate::barriers::record_textures(list, &exact.iter().map(|b| b[0]).collect::<Vec<_>>());
+            }
+            if whole {
+                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                    copy.hold(Box::new(inputs));
+                }
+            }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
@@ -19026,6 +19048,11 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    // The SDK needs a HUD-less image matching the swap-chain size,
+                    // so take the scaled scene before the interface planes.
+                    if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]) {
+                        copy.hold(Box::new(inputs));
+                    }
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -19055,6 +19082,9 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
+            if !exact.is_empty() {
+                crate::barriers::record_textures(list, &exact.iter().map(|b| b[1]).collect::<Vec<_>>());
+            }
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
@@ -19089,7 +19119,9 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
+                crate::xefg::before_present();
                 presented(self.present_swap_chain(&p.swap_chain));
+                crate::xefg::after_present();
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -19198,10 +19230,14 @@ impl Host {
             };
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
-            let swap_chain = match proxied {
+            // Explicit XeSS selection owns the swap chain, otherwise use
+            // Streamline or the ordinary DXGI swap chain.
+            let xess = crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc);
+            let swap_chain = if let Some(chain) = xess { chain } else {
+                let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                    proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                });
+                match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
                     swap_chain
@@ -19215,8 +19251,9 @@ impl Host {
                 None => factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
+                }
             };
-            let swap_chain = if self.is_amd() && !crate::slfg::backend_streamline() {
+            let swap_chain = if self.is_amd() && !crate::slfg::backend_streamline() && !crate::dlssfg::xess_selected() && !crate::xefg::presents() {
                 match crate::fsrfg::wrap(swap_chain, &self.queues[crate::queues::GRAPHICS]) {
                     Ok(native) => native,
                     Err(Some(ours)) => ours,

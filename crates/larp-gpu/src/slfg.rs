@@ -75,6 +75,9 @@ macro_rules! once {
 /// MFG Unlocker ([`prefer`]). Else larp's own NGX path, on Windows and
 /// under Wine alike.
 pub fn backend_streamline() -> bool {
+    // An explicit XeSS generator selection owns the native swap chain.
+    // The saved DLSS backend only matters outside a XeSS run.
+    if crate::dlssfg::xess_selected() { return false }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = asks_streamline(std::env::var_os("LARP_FG_BACKEND").as_deref());
