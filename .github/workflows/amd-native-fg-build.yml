@@ -1,0 +1,54 @@
+name: Dev Windows build
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Shader policy tests
+        run: cargo test -p larp-shader no_live_quads_tests
+      - name: Native proxy geometry tests
+        run: cargo test -p larp-gpu --lib fsrfg
+      - name: XeSS FG multiplier tests
+        run: cargo test -p larp-gpu --lib xefg::tests
+      - name: Anti-Lag 2 and frame generation tests
+        run: cargo test -p larp-gpu --lib antilag2_starts_off_is_asked_and_yields_to_framegen
+      - name: F9 presentation accounting tests
+        run: |
+          cargo test -p larp-gpu --lib presented_more_tracks_generated_swapchain_presents
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p larp-gpu --lib measured_fg_rate_uses_reported_pictures_not_requested_multiplier
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p larp-gpu --lib native_fg_small_panel_reports_measured_output_rate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p larp-gpu --lib xess_panel_stays_visible_on_uninterpolated_frames_until_turned_off
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p larp-gpu --lib xess_fg_small_panel_keeps_measured_output_when_interpolation_is_skipped
+      - name: XeSS menu restart tests
+        run: cargo test -p larp-hle --lib only_transitions_into_or_out_of_xess_need_a_restart
+      - name: Build Windows release
+        run: cargo build --release -p larp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-dev-${{ github.sha }}
+          path: target/release/larp.exe
+          if-no-files-found: error
+          retention-days: 7
