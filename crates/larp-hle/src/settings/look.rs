@@ -128,7 +128,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.frames",
         &[
             ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
-            ("look.section.compat", &["+mfg_unlocker"]),
+            ("look.section.compat", &["+mfg_unlocker", "+no_live_quads"]),
             ("look.section.latency", &["reflex", "antilag2"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
@@ -695,13 +695,15 @@ fn view(s: &mut State) -> View {
                     let fixed = super::extra::fixed(i);
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
+                    let pending = super::extra::pending(s, i);
+                    pending_any |= pending;
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: at.custom.map_or_else(|| values[at.index].clone(), |sens| sens.to_string()),
+                        value: if super::extra::custom_fixed(i) { t("look.shader_compat.custom").to_owned() } else { at.custom.map_or_else(|| values[at.index].clone(), |sens| sens.to_string()) },
                         control: if off_on { Control::Switch(o.values[at.index].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed,
-                        pending: false,
+                        pending,
                     }
                 }
                 Item::See => Line::Row {

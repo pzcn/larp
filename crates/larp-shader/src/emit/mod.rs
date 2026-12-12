@@ -593,10 +593,19 @@ pub fn differs_by_diagnostics_hash(hash: u64) -> bool {
 /// The other form is the one a program falls back to when the first does not translate:
 /// a killed lane is no quad partner past the kill, so derivatives at the edge of an
 /// alpha-tested surface can differ.
+// Known Windows AMD device-loss shaders from larp-amd 4.6.1.
+const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
-    /// Not set, or not readable: every such program on an AMD host under Windows where
-    /// [`WINDOWS_AMD_DEFAULTS`] says so, none on another (nor under Wine, [`live_quads_host`]).
+    /// Not set, or not readable: the known affected programs on AMD under Windows,
+    /// none on another host (nor under Wine, [`live_quads_host`]).
     ByHost,
     /// `0`, `off`, `none`, `false`, `no`.
     None,
@@ -667,7 +676,7 @@ impl NoLiveQuads {
     /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
     fn takes(&self, host_amd: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd,
+            NoLiveQuads::ByHost => host_amd && DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
@@ -678,7 +687,9 @@ impl NoLiveQuads {
     /// the hosts and runs it changes nothing for stay as they were.
     fn key(&self, host_amd: bool) -> Option<String> {
         match self {
-            NoLiveQuads::ByHost => host_amd.then(|| "all".to_owned()),
+            NoLiveQuads::ByHost => host_amd.then(|| {
+                DEFAULT_NO_LIVE_QUADS.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")
+            }),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
             NoLiveQuads::Named(named) => {
@@ -721,7 +732,9 @@ fn live_quads_host() -> bool {
 
 /// [`live_quads_host`] of a host by its vendor, under Wine or not.
 fn live_quads_host_for(is_amd: bool, on_wine: bool) -> bool {
-    WINDOWS_AMD_DEFAULTS && is_amd && !on_wine
+    // The targeted five-hash default applies on AMD under Windows even though
+    // the broader AMD defaults stay off on main ([`WINDOWS_AMD_DEFAULTS`]).
+    is_amd && !on_wine
 }
 
 /// [`translate`] with every pixel program's killed lanes leaving at the kill, whatever
@@ -1738,14 +1751,15 @@ mod windows_amd_default_tests {
     }
 
     /// AMD's native-Windows translator defaults are off: an unset switch
-    /// stays off off Wine, no host takes `LARP_NO_LIVE_QUADS` by default, and
-    /// `LARP_HEAP_FIRST_LANE` is off on an AMD card under Windows.
+    /// stays off off Wine and `LARP_HEAP_FIRST_LANE` is off on an AMD card
+    /// under Windows. `LARP_NO_LIVE_QUADS` alone keeps its targeted
+    /// five-hash default there (never under Wine).
     #[test]
     fn amd_windows_defaults_are_off() {
         // Native Windows (not Wine), an AMD card, nothing set: off.
         assert!(!windows_switch_for(None, false));
         assert!(!windows_switch_for(Some(" "), false));
-        assert!(!super::live_quads_host_for(true, false));
+        assert!(super::live_quads_host_for(true, false));
         assert!(!super::lower::heap_first_lane_default(true, false, None));
         // Asked for, each still turns on; `0` stays off.
         assert!(windows_switch_for(Some("1"), false));
@@ -1763,119 +1777,6 @@ mod windows_amd_default_tests {
     }
 }
 
-#[cfg(test)]
-mod no_live_quads_tests {
-    use super::{NoLiveQuads, parse_no_live_quads, read_no_live_quads};
-
-    const A: u64 = 0xc10e_7d95_d826_6d2a;
-    const B: u64 = 0x43fc_2af1_f709_20f1;
-
-    #[test]
-    fn unset_takes_every_program_on_an_amd_host_and_none_on_another() {
-        for unset in [None, Some(""), Some("  ")] {
-            let asked = parse_no_live_quads(unset);
-            assert_eq!(asked, NoLiveQuads::ByHost);
-            assert!(asked.takes(true, A));
-            assert!(!asked.takes(false, A));
-        }
-    }
-
-    #[test]
-    fn off_takes_none_and_all_takes_every_program_whatever_the_host() {
-        for off in ["0", "off", "none", " OFF ", "false", "No"] {
-            let asked = parse_no_live_quads(Some(off));
-            assert_eq!(asked, NoLiveQuads::None, "{off:?}");
-            assert!(!asked.takes(true, A) && !asked.takes(false, A));
-        }
-        for all in ["1", "on", "all", "All", "true", " YES "] {
-            let asked = parse_no_live_quads(Some(all));
-            assert_eq!(asked, NoLiveQuads::All, "{all:?}");
-            assert!(asked.takes(true, A) && asked.takes(false, A));
-        }
-    }
-
-    #[test]
-    fn a_list_takes_the_programs_it_names_only_on_any_host() {
-        let asked = parse_no_live_quads(Some(" C10E7D95D8266D2A , 43fc2af1f70920f1,c10e7d95d8266d2a,"));
-        assert_eq!(asked, NoLiveQuads::Named(vec![B, A]));
-        for amd in [false, true] {
-            assert!(asked.takes(amd, A) && asked.takes(amd, B));
-            assert!(!asked.takes(amd, A + 1));
-        }
-    }
-
-    #[test]
-    fn a_value_that_is_no_list_of_hashes_is_as_unset() {
-        for bad in ["maybe", "c10e7d95", "c10e7d95d8266d2a,xyz", "c10e7d95d8266d2a;43fc2af1f70920f1", ",", "0,c10e7d95d8266d2a"] {
-            assert_eq!(parse_no_live_quads(Some(bad)), NoLiveQuads::ByHost, "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn hashes_may_be_written_with_0x() {
-        let asked = parse_no_live_quads(Some("0xc10e7d95d8266d2a, 0X43FC2AF1F70920F1"));
-        assert_eq!(asked, NoLiveQuads::Named(vec![B, A]));
-        assert_eq!(parse_no_live_quads(Some("0XC10E7D95D8266D2A")), NoLiveQuads::Named(vec![A]));
-        // Still 16 digits after the prefix.
-        assert_eq!(parse_no_live_quads(Some("0xc10e7d95")), NoLiveQuads::ByHost);
-        assert_eq!(parse_no_live_quads(Some("0x0c10e7d95d8266d2a")), NoLiveQuads::ByHost);
-    }
-
-    #[test]
-    fn all_in_a_list_takes_every_program() {
-        for all in ["all,c10e7d95d8266d2a", "c10e7d95d8266d2a, ALL", "yes,0x43fc2af1f70920f1", "all,xyz"] {
-            let asked = parse_no_live_quads(Some(all));
-            assert_eq!(asked, NoLiveQuads::All, "{all:?}");
-            assert!(asked.takes(false, A) && asked.takes(true, B));
-        }
-    }
-
-    #[test]
-    fn the_entries_not_read_are_named_as_written() {
-        let read = |value: &str| read_no_live_quads(Some(value)).1;
-        assert_eq!(read("c10e7d95d8266d2a, XYZ ,c10e7d95"), ["XYZ", "c10e7d95"]);
-        assert_eq!(read("all,Junk"), ["Junk"]);
-        assert_eq!(read("0,c10e7d95d8266d2a"), ["0"]);
-        // A word, a list of hashes or nothing leaves nothing unread.
-        for read_all in ["", "0", "true", "all,c10e7d95d8266d2a", "0xc10e7d95d8266d2a,", ","] {
-            assert!(read(read_all).is_empty(), "{read_all:?}");
-        }
-        assert!(read_no_live_quads(None).1.is_empty());
-    }
-
-    /// The cache's key holds the switch only where it takes a program, and one spelling of
-    /// each choice: a host or run it changes nothing for keeps the translations it has, and
-    /// one it changes something for is never served the other form's.
-    #[test]
-    fn the_cache_key_differs_exactly_where_the_translations_do() {
-        let key = |value: Option<&str>, amd: bool| parse_no_live_quads(value).key(amd);
-        // As before the switch: another vendor's host with it unset or off, an AMD host with it off.
-        assert_eq!(key(None, false), None);
-        assert_eq!(key(Some("0"), false), None);
-        assert_eq!(key(Some("0"), true), None);
-        // An AMD host's default is `all`, and is keyed as `all` asked for is.
-        assert_eq!(key(None, true).as_deref(), Some("all"));
-        assert_eq!(key(Some("ALL"), false), key(None, true));
-        assert_eq!(key(Some("1"), true), key(None, true));
-        assert_eq!(key(Some("yes"), false), key(None, true));
-        assert_eq!(key(Some("all,c10e7d95d8266d2a"), false), key(None, true));
-        // A list is keyed by its programs, however it is written.
-        let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), true);
-        assert_eq!(list.as_deref(), Some("43fc2af1f70920f1,c10e7d95d8266d2a"));
-        assert_eq!(key(Some(" 43FC2AF1F70920F1 ,c10e7d95d8266d2a, 43fc2af1f70920f1"), false), list);
-        assert_eq!(key(Some("0x43fc2af1f70920f1,0XC10E7D95D8266D2A"), false), list);
-        assert_ne!(list, key(Some("all"), true));
-        assert_ne!(key(Some("c10e7d95d8266d2a"), true), list);
-        // What is keyed takes programs, and what is not keyed takes none.
-        for value in [None, Some("0"), Some("all"), Some("c10e7d95d8266d2a"), Some("junk")] {
-            for amd in [false, true] {
-                let asked = parse_no_live_quads(value);
-                let takes_some = asked.takes(amd, A) || asked.takes(amd, B);
-                assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
-            }
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -2475,5 +2376,126 @@ mod widen_tests {
             !super::barrier_in_wide(&p, &st, &wide),
             "acyclic post-dominator q=2 -> exit must not refuse widening",
         );
+    }
+}
+
+#[cfg(test)]
+mod no_live_quads_tests {
+    use super::{DEFAULT_NO_LIVE_QUADS, NoLiveQuads, parse_no_live_quads, read_no_live_quads};
+
+    const A: u64 = 0xc10e_7d95_d826_6d2a;
+    const B: u64 = 0x43fc_2af1_f709_20f1;
+
+    #[test]
+    fn unset_takes_only_reported_programs_on_an_amd_host() {
+        for unset in [None, Some(""), Some("  ")] {
+            let asked = parse_no_live_quads(unset);
+            assert_eq!(asked, NoLiveQuads::ByHost);
+            assert!(DEFAULT_NO_LIVE_QUADS.windows(2).all(|w| w[0] < w[1]));
+            for hash in DEFAULT_NO_LIVE_QUADS {
+                assert!(asked.takes(true, hash));
+                assert!(!asked.takes(false, hash));
+            }
+            assert!(!asked.takes(true, A + 1));
+        }
+    }
+
+    #[test]
+    fn off_takes_none_and_all_takes_every_program_whatever_the_host() {
+        for off in ["0", "off", "none", " OFF ", "false", "No"] {
+            let asked = parse_no_live_quads(Some(off));
+            assert_eq!(asked, NoLiveQuads::None, "{off:?}");
+            assert!(!asked.takes(true, A) && !asked.takes(false, A));
+        }
+        for all in ["1", "on", "all", "All", "true", " YES "] {
+            let asked = parse_no_live_quads(Some(all));
+            assert_eq!(asked, NoLiveQuads::All, "{all:?}");
+            assert!(asked.takes(true, A) && asked.takes(false, A));
+        }
+    }
+
+    #[test]
+    fn a_list_takes_the_programs_it_names_only_on_any_host() {
+        let asked = parse_no_live_quads(Some(" C10E7D95D8266D2A , 43fc2af1f70920f1,c10e7d95d8266d2a,"));
+        assert_eq!(asked, NoLiveQuads::Named(vec![B, A]));
+        for amd in [false, true] {
+            assert!(asked.takes(amd, A) && asked.takes(amd, B));
+            assert!(!asked.takes(amd, A + 1));
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_no_list_of_hashes_is_as_unset() {
+        for bad in ["maybe", "c10e7d95", "c10e7d95d8266d2a,xyz", "c10e7d95d8266d2a;43fc2af1f70920f1", ",", "0,c10e7d95d8266d2a"] {
+            assert_eq!(parse_no_live_quads(Some(bad)), NoLiveQuads::ByHost, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hashes_may_be_written_with_0x() {
+        let asked = parse_no_live_quads(Some("0xc10e7d95d8266d2a, 0X43FC2AF1F70920F1"));
+        assert_eq!(asked, NoLiveQuads::Named(vec![B, A]));
+        assert_eq!(parse_no_live_quads(Some("0XC10E7D95D8266D2A")), NoLiveQuads::Named(vec![A]));
+        // Still 16 digits after the prefix.
+        assert_eq!(parse_no_live_quads(Some("0xc10e7d95")), NoLiveQuads::ByHost);
+        assert_eq!(parse_no_live_quads(Some("0x0c10e7d95d8266d2a")), NoLiveQuads::ByHost);
+    }
+
+    #[test]
+    fn all_in_a_list_takes_every_program() {
+        for all in ["all,c10e7d95d8266d2a", "c10e7d95d8266d2a, ALL", "yes,0x43fc2af1f70920f1", "all,xyz"] {
+            let asked = parse_no_live_quads(Some(all));
+            assert_eq!(asked, NoLiveQuads::All, "{all:?}");
+            assert!(asked.takes(false, A) && asked.takes(true, B));
+        }
+    }
+
+    #[test]
+    fn the_entries_not_read_are_named_as_written() {
+        let read = |value: &str| read_no_live_quads(Some(value)).1;
+        assert_eq!(read("c10e7d95d8266d2a, XYZ ,c10e7d95"), ["XYZ", "c10e7d95"]);
+        assert_eq!(read("all,Junk"), ["Junk"]);
+        assert_eq!(read("0,c10e7d95d8266d2a"), ["0"]);
+        // A word, a list of hashes or nothing leaves nothing unread.
+        for read_all in ["", "0", "true", "all,c10e7d95d8266d2a", "0xc10e7d95d8266d2a,", ","] {
+            assert!(read(read_all).is_empty(), "{read_all:?}");
+        }
+        assert!(read_no_live_quads(None).1.is_empty());
+    }
+
+    /// The cache's key holds the switch only where it takes a program, and one spelling of
+    /// each choice: a host or run it changes nothing for keeps the translations it has, and
+    /// one it changes something for is never served the other form's.
+    #[test]
+    fn the_cache_key_differs_exactly_where_the_translations_do() {
+        let key = |value: Option<&str>, amd: bool| parse_no_live_quads(value).key(amd);
+        // As before the switch: another vendor's host with it unset or off, an AMD host with it off.
+        assert_eq!(key(None, false), None);
+        assert_eq!(key(Some("0"), false), None);
+        assert_eq!(key(Some("0"), true), None);
+        // The AMD default is the known list, not the blanket workaround.
+        let defaults = "35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a";
+        assert_eq!(key(None, true).as_deref(), Some(defaults));
+        assert_eq!(key(Some(defaults), false), key(None, true));
+        assert_ne!(key(Some("ALL"), false), key(None, true));
+        for all in ["ALL", "1", "yes", "all,c10e7d95d8266d2a"] {
+            assert_eq!(key(Some(all), false).as_deref(), Some("all"));
+            assert_eq!(key(Some(all), true).as_deref(), Some("all"));
+        }
+        // A list is keyed by its programs, however it is written.
+        let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), true);
+        assert_eq!(list.as_deref(), Some("43fc2af1f70920f1,c10e7d95d8266d2a"));
+        assert_eq!(key(Some(" 43FC2AF1F70920F1 ,c10e7d95d8266d2a, 43fc2af1f70920f1"), false), list);
+        assert_eq!(key(Some("0x43fc2af1f70920f1,0XC10E7D95D8266D2A"), false), list);
+        assert_ne!(list, key(Some("all"), true));
+        assert_ne!(key(Some("c10e7d95d8266d2a"), true), list);
+        // What is keyed takes programs, and what is not keyed takes none.
+        for value in [None, Some("0"), Some("all"), Some("c10e7d95d8266d2a"), Some("junk")] {
+            for amd in [false, true] {
+                let asked = parse_no_live_quads(value);
+                let takes_some = asked.takes(amd, A) || asked.takes(amd, B);
+                assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
+            }
+        }
     }
 }

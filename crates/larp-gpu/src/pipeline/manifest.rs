@@ -551,7 +551,14 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     }
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
+    // Hash the effective vendor-aware policy, not the spelling of its environment value.
+    if let Some(policy) = larp_shader::emit::no_live_quads_key() {
+        hash.update(b"LARP_NO_LIVE_QUADS=");
+        hash.update(policy.as_bytes());
+        hash.update(&[0]);
+    }
     for name in larp_shader::SWITCHES {
+        if *name == "LARP_NO_LIVE_QUADS" { continue; }
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
         match std::env::var_os(name) {

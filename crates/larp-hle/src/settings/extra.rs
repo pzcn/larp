@@ -118,6 +118,16 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: Some("LARP_HAPTICS_GAIN_DB"),
     },
+    Start {
+        key: "no_live_quads",
+        store: Store::Menu,
+        values: &[
+            ("precise", "look.shader_compat.precise"),
+            ("all", "look.shader_compat.all"),
+            ("0", "look.shader_compat.off"),
+        ],
+        first: Some("LARP_NO_LIVE_QUADS"),
+    },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start {
         key: "fg_backend",
@@ -236,6 +246,9 @@ impl Selection {
 /// Read the active value once for both the label and the chooser.
 pub(super) fn selection(s: &State, i: usize) -> Selection {
     let o = &STARTS[i];
+    if fixed(i) {
+        if let Some(choice) = startup_choice(o) { return Selection { index: choice, custom: None }; }
+    }
     if fixed(i)
         && let Some(raw) = o.first.and_then(first_raw)
         && let Some(index) = match_first_value(o, &raw)
@@ -361,6 +374,35 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
 /// default (100 %) is in the middle so that smaller sizes come before it.
 fn default_of(o: &Start) -> usize {
     if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+}
+
+/// The startup choice of the AMD options, from the environment already read
+/// by the renderer. None for unrelated rows or a user-supplied hash list.
+fn startup_choice(o: &Start) -> Option<usize> {
+    let raw = std::env::var(o.first?).unwrap_or_default();
+    let value = raw.trim().to_ascii_lowercase();
+    match o.key {
+        "no_live_quads" => match value.as_str() {
+            "" => Some(0),
+            "1" | "on" | "all" | "true" | "yes" => Some(1),
+            "0" | "off" | "none" | "false" | "no" => Some(2),
+            _ if value.split(',').any(|v| matches!(v.trim(), "1" | "on" | "all" | "true" | "yes")) => Some(1),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The AMD options cannot change the active shader cache or swap chain
+/// until a new process starts. Show the existing restart indicator.
+pub(super) fn pending(s: &State, i: usize) -> bool {
+    !fixed(i) && startup_choice(&STARTS[i]).is_some_and(|running| running != current(s, i))
+}
+
+/// For an externally fixed custom shader list, show a truthful label
+/// instead of implying that the five-hash default is in use.
+pub(super) fn custom_fixed(i: usize) -> bool {
+    STARTS[i].key == "no_live_quads" && fixed(i) && startup_choice(&STARTS[i]).is_none()
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.

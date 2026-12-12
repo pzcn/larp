@@ -116,6 +116,7 @@ fn build() -> &'static [u8; 32] {
         // `larp_core::switch`'s words also has its resolved value hashed
         // above, because those words are not among the translator's sources.
         for name in larp_shader::SWITCHES {
+            if *name == "LARP_NO_LIVE_QUADS" { continue; }
             hash.update(name.as_bytes());
             hash.update(b"=");
             if let Some(value) = std::env::var_os(name) {
