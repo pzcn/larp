@@ -172,6 +172,12 @@ fn add_generated(counter: &AtomicU64, count: u64) {
     }
 }
 
+/// Output FPS from a sample of the shared presentation counter. A requested
+/// generator does not imply a multiplier: skipped frames contribute no extras.
+pub(super) fn measured_fg_rate(each: u32, presents: u64, seconds: f64) -> Option<f64> {
+    (each > 1 && seconds > 0.0).then(|| presents as f64 / seconds)
+}
+
 /// The presents counted so far.
 #[cfg(test)]
 pub(crate) fn presents() -> u64 {
@@ -530,11 +536,17 @@ mod sampler {
                 (n, sum) = (n + 1, sum + ms);
             }
             let (each, _, _) = super::generation();
-            let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 1 && t1 > t0 => {
-                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+            let shown = if crate::slfg::live() {
+                // Keep Streamline's existing estimate. AMD's native callback
+                // counts generated pictures, so it uses the measured path below.
+                (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
+            } else {
+                match (self.presents.front(), self.presents.back()) {
+                    (Some(&(t0, c0)), Some(&(t1, c1))) if t1 > t0 => {
+                        super::measured_fg_rate(each, c1.saturating_sub(c0), t1.duration_since(t0).as_secs_f64())
+                    }
+                    _ => None,
                 }
-                _ => None,
             };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
@@ -673,6 +685,15 @@ mod sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_fg_rate_uses_reported_pictures_not_requested_multiplier() {
+        assert_eq!(measured_fg_rate(2, 80, 1.0), Some(80.0));
+        assert_eq!(measured_fg_rate(2, 60, 1.0), Some(60.0));
+        assert_eq!(measured_fg_rate(2, 40, 1.0), Some(40.0));
+        assert_eq!(measured_fg_rate(0, 80, 1.0), None);
+        assert_eq!(measured_fg_rate(2, 80, 0.0), None);
+    }
 
     #[test]
     fn presented_more_tracks_generated_swapchain_presents() {

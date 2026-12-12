@@ -97,22 +97,26 @@ pub(super) fn sized(size: super::perf::Size) {
 
 impl Recorder {
     fn snapshot(&mut self, now: f64, presents: u64) -> Snapshot {
+        self.snapshot_with_generation(now, presents, super::perf::generation())
+    }
+
+    fn snapshot_with_generation(&mut self, now: f64, presents: u64, generation: (u32, &'static str, bool)) -> Snapshot {
         // Rates over the last paint's while.
         let (presents0, at0, frames) = self.counts;
         let secs = ((now - at0) / 1000.0).max(0.001);
         let title = f64::from(frames) / secs;
-        let screen = (presents - presents0) as f64 / secs;
+        let screen = super::perf::measured_fg_rate(generation.0, presents.saturating_sub(presents0), secs);
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
-        let (times, _, amd) = super::perf::generation();
+        let (times, _, amd) = generation;
         let (_, height) = output();
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
             low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
             generation: (times, amd),
-            // `PRESENTS` tracks both NGX and Streamline actually presented generated frames.
-            screen_fps: if times > 1 { screen } else { title },
+            // The shared counter includes the native generator's reported pictures.
+            screen_fps: screen.unwrap_or(title),
             counted: lows.is_some(),
 
             height,
@@ -229,6 +233,20 @@ mod tests {
             last_frame: None,
             to_paint,
         }
+    }
+
+    #[test]
+    fn native_fg_small_panel_reports_measured_output_rate() {
+        let mut r = recorder_with(0);
+        for (pictures, expected) in [(80, 80.0), (60, 60.0), (40, 40.0)] {
+            r.counts = (1000, 0.0, 40);
+            let snapshot = r.snapshot_with_generation(1000.0, 1000 + pictures, (2, "FSR", true));
+            assert_eq!(snapshot.fps, 40.0);
+            assert_eq!(snapshot.generation.0, 2);
+            assert_eq!(snapshot.screen_fps, expected);
+        }
+        r.counts = (1000, 0.0, 40);
+        assert_eq!(r.snapshot_with_generation(1000.0, 1080, (0, "", false)).screen_fps, 40.0);
     }
 
     /// The 1 % low is shown from 100 frames and includes the whole slow tail.

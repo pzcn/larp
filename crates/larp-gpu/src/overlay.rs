@@ -782,7 +782,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{PreparedPanels, prepare, record};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
@@ -930,13 +930,14 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         pitch: u32,
         at: (u32, u32),
         size: (u32, u32),
+        target: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     ) -> bool {
         if !takes(format) || at.0 >= width || at.1 >= height {
             return false;
         }
         let Some(pass) = pass(host) else { return false };
         let Some(pipeline) = pipeline(host, pass, format) else { return false };
-        let rtv = host.rtv(0, Some(back), None);
+        let rtv = target.unwrap_or_else(|| host.rtv(0, Some(back), None));
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
         let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
@@ -1092,11 +1093,63 @@ mod copy {
         })
     }
 
-    /// Records into `list` the copies of the panels shown into `back` (in
-    /// the copy-destination state, `width` x `height` of `format`), drawing
-    /// a panel first if it changed. Returns the buffers copied from, which
-    /// the caller keeps until the list has run; `None` if nothing was
-    /// recorded.
+    /// Immutable uploads and positions for a frame's overlay. The AMD callback
+    /// records them after interpolation; the regular path still records here.
+    struct PanelCopy {
+        buffer: Arc<UploadSlot>,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        at: (u32, u32),
+        blend: bool,
+    }
+
+    pub(crate) struct PreparedPanels(Vec<PanelCopy>);
+
+    impl PreparedPanels {
+        pub(crate) fn record(
+            &self,
+            host: &crate::host::Host,
+            list: &ID3D12GraphicsCommandList,
+            back: &ID3D12Resource,
+            format: DXGI_FORMAT,
+            [width, height]: [u32; 2],
+            target: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+        ) -> Vec<Held> {
+            self.0.iter().filter_map(|panel| {
+                let f = panel.footprint.Footprint;
+                if panel.blend {
+                    return super::blend::draw(host, list, back, format, (width, height),
+                        &panel.buffer.resource, f.RowPitch, panel.at, (f.Width, f.Height), target)
+                        .then(|| Held(Arc::clone(&panel.buffer)));
+                }
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: borrowed resource; the snapshot owns it.
+                    pResource: unsafe { std::mem::transmute_copy(&panel.buffer.resource) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: panel.footprint },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(back) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                // SAFETY: the snapshot stays alive until the GPU finishes the copy.
+                unsafe { list.CopyTextureRegion(&to, panel.at.0, panel.at.1, 0, &from, None) };
+                Some(Held(Arc::clone(&panel.buffer)))
+            }).collect()
+        }
+    }
+
+    pub(crate) fn prepare(
+        host: &crate::host::Host, format: DXGI_FORMAT, width: u32, height: u32,
+    ) -> Option<PreparedPanels> {
+        let texel = texel(format)?;
+        let panels: Vec<_> = PLACES.iter()
+            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            .filter_map(|&place| prepare_one(host, format, texel, width, height, place))
+            .collect();
+        (!panels.is_empty()).then_some(PreparedPanels(panels))
+    }
+
     pub(crate) fn record(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1105,27 +1158,18 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<Held>> {
-        let texel = texel(format)?;
-        let buffers: Vec<Held> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
+        let buffers = prepare(host, format, width, height)?.record(host, list, back, format, [width, height], None);
         (!buffers.is_empty()).then_some(buffers)
     }
 
-    /// [`record`] for the panel at `place`.
-    #[allow(clippy::too_many_arguments)]
-    fn record_one(
+    fn prepare_one(
         host: &crate::host::Host,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
         format: DXGI_FORMAT,
         texel: Texel,
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<Held> {
+    ) -> Option<PanelCopy> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
@@ -1179,7 +1223,7 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d, place);
+                return prepared(width, height, d, place);
             }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -1202,62 +1246,28 @@ mod copy {
             d.number = number;
             d.inset = inset;
         }
-        if d.blend {
-            return blended(host, list, back, format, width, height, d, place);
-        }
-        let (slot, footprint) = d.buffer.as_ref()?;
-        let buffer = &slot.resource;
-        let f = footprint.Footprint;
-        let inset = d.inset;
-        if f.Width + inset > width || f.Height + inset > height {
-            return None;
-        }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
-            Place::Top => ((width - f.Width) / 2, inset),
-        };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(buffer) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
-        };
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(back) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
-        // SAFETY: an open list; the back buffer is a copy destination and
-        // holds the footprint at (x, y); the caller keeps the buffer until
-        // the list has run.
-        unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(Held(Arc::clone(slot)))
+        prepared(width, height, d, place)
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
-    fn blended(
-        host: &crate::host::Host,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
-        format: DXGI_FORMAT,
-        width: u32,
-        height: u32,
-        d: &Drawn,
-        place: Place,
-    ) -> Option<Held> {
+    fn prepared(width: u32, height: u32, d: &Drawn, place: Place) -> Option<PanelCopy> {
         let (slot, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
-        if f.Width > width || f.Height > height {
-            return None;
-        }
-        let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+        let at = if d.blend {
+            if f.Width > width || f.Height > height { return None }
+            match place {
+                Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+                _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+            }
+        } else {
+            let inset = d.inset;
+            if f.Width + inset > width || f.Height + inset > height { return None }
+            match place {
+                Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+                Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
+                Place::Top => ((width - f.Width) / 2, inset),
+            }
         };
-        super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| Held(Arc::clone(slot)))
+        Some(PanelCopy { buffer: Arc::clone(slot), footprint: *footprint, at, blend: d.blend })
     }
 
 }

@@ -67,6 +67,10 @@ pub struct OverrideVersion {
 const _: () = {
     assert!(std::mem::size_of::<OverrideVersion>() == 24);
 };
+// AMD frame interpolation swap-chain API (DX12).
+pub const CREATE_FGSWAPCHAIN_WRAP_DX12: u64 = 0x0003_0001;
+pub const DISPATCH_FGSWAPCHAIN_WAIT_FOR_PRESENTS_DX12: u64 = 0x0003_0007;
+pub const CREATE_FGSWAPCHAIN_VERSION_DX12: u64 = 0x0003_000B;
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.

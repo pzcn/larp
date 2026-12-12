@@ -130,6 +130,12 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start {
+        key: "fsr_fg_proxy",
+        store: Store::Menu,
+        values: &[("0", "look.fg_backend.larp"), ("1", "look.fsr_proxy.native")],
+        first: Some("LARP_FSR_FG_PROXY"),
+    },
+    Start {
         key: "fg_backend",
         store: Store::Menu,
         values: &[("ngx", "look.fg_backend.larp"), ("streamline", "Streamline")],
@@ -382,6 +388,7 @@ fn startup_choice(o: &Start) -> Option<usize> {
     let raw = std::env::var(o.first?).unwrap_or_default();
     let value = raw.trim().to_ascii_lowercase();
     match o.key {
+        "fsr_fg_proxy" => Some(usize::from(value == "1")),
         "no_live_quads" => match value.as_str() {
             "" => Some(0),
             "1" | "on" | "all" | "true" | "yes" => Some(1),

@@ -18906,11 +18906,12 @@ impl Host {
             );
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if crate::fsrfg::proxy() { crate::dlssfg::before_replace(); } else { crate::dlssfg::before_resize(); }
             crate::slfg::resizing();
             // Also retire windows whose destruction we did not observe.
             window_destroyed(p.hwnd.0);
             *presenter = None;
+            if crate::fsrfg::proxy() { crate::fsrfg::destroy_proxy(); }
         }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -19215,6 +19216,15 @@ impl Host {
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
             };
+            let swap_chain = if self.is_amd() && !crate::slfg::backend_streamline() {
+                match crate::fsrfg::wrap(swap_chain, &self.queues[crate::queues::GRAPHICS]) {
+                    Ok(native) => native,
+                    Err(Some(ours)) => ours,
+                    Err(None) => factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?,
+                }
+            } else { swap_chain };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
